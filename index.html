@@ -213,10 +213,31 @@
             <span id="cameraSourceTag" class="px-2.5 py-1 rounded-full text-[11px] font-mono-num bg-slate-950/75 text-slate-300 border border-slate-700/70 backdrop-blur-md">
               MODO SIMULADO
             </span>
+            <span id="posePipelineTag" class="px-2.5 py-1 rounded-full text-[11px] font-mono-num bg-amber-950/80 text-amber-200 border border-amber-500/40 backdrop-blur-md">
+              ESQUELETO: SIMULADO
+            </span>
             <span id="fpsCounter" class="px-2 py-1 rounded-full text-[11px] font-mono-num bg-slate-950/75 text-sky-300 border border-slate-700/70 backdrop-blur-md">
               -- FPS
             </span>
           </div>
+        </div>
+
+        <!-- Explicit Pose Engine Diagnostic Strip (visible when camera is active or when fallback occurs) -->
+        <div
+          id="poseDiagnosticBar"
+          class="hidden absolute bottom-14 inset-x-3 z-10 rounded-xl px-3 py-2 bg-slate-950/88 border border-slate-700/80 text-[11px] text-slate-200 backdrop-blur-md flex items-center justify-between gap-2"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <span id="poseDiagDot" class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
+            <span id="poseDiagText" class="truncate">Aguardando detecção articular...</span>
+          </div>
+          <button
+            id="btnQuickCriticalTest"
+            type="button"
+            class="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/50 text-red-200 font-semibold shrink-0 transition touch-manipulation"
+          >
+            Testar Postura Crítica
+          </button>
         </div>
 
         <!-- Out-of-Threshold AEP Alert Banner -->
@@ -291,7 +312,7 @@
           <svg class="w-4 h-4 text-amber-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polygon points="5 3 19 12 5 21 5 3" />
           </svg>
-          <span id="btnToggleSimLabel">Simulação: ON</span>
+          <span id="btnToggleSimLabel">IA Real (MediaPipe)</span>
         </button>
 
         <button
@@ -304,6 +325,20 @@
             <circle cx="12" cy="12" r="3.5" fill="currentColor" />
           </svg>
           <span>Capturar Evidência</span>
+        </button>
+      </div>
+
+      <!-- Quick Posture Test Bar for Live Camera or Simulated Validation -->
+      <div class="flex flex-wrap items-center justify-between gap-2 bg-industrial-900/90 border border-slate-800 rounded-xl px-3.5 py-2.5">
+        <div class="text-[11px] text-slate-300">
+          <strong class="text-white">Validação rápida:</strong> Alterne entre <span class="text-sky-300 font-semibold">IA Real (MediaPipe)</span> e <span class="text-amber-300 font-semibold">Simulado Sobreposto</span> ou dispare uma postura crítica para testar alertas e captura.
+        </div>
+        <button
+          id="btnTriggerCriticalPosture"
+          type="button"
+          class="px-3 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 active:scale-[0.98] border border-red-500/50 text-red-200 text-xs font-bold transition touch-manipulation shrink-0"
+        >
+          Testar Postura Crítica
         </button>
       </div>
 
@@ -571,6 +606,7 @@
 
   <!-- MediaPipe Pose via CDN (with resilient fallback to simulated / geometric pose if unavailable) -->
   <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
 
   <script>
     /**
@@ -631,6 +667,9 @@
         cameraActive: false,
         facingMode: 'environment', // 'environment' | 'user'
         simulationActive: true,
+        poseEngineMode: 'simulated', // 'mediapipe' | 'simulated'
+        poseStatus: 'SIMULATED', // 'LOADING' | 'LIVE' | 'SIMULATED' | 'PAUSED'
+        poseDiagMessage: 'Esqueleto simulado ativo sobre o cenário/câmera.',
         simScenario: 'safe', // 'safe' | 'moderate' | 'lifting' | 'reach'
         safeThreshold: 20,
         riskThreshold: 45,
@@ -639,6 +678,8 @@
         pendingSnapshotDataUrl: null,
         pendingMetrics: null,
         currentLandmarks: null,
+        lastRealPoseTimestamp: 0,
+        mediaPipeLoadStart: 0,
         currentMetrics: {
           trunkAngle: 8,
           neckAngle: 6,
@@ -659,7 +700,16 @@
         mediaPipePose: null,
         mediaPipeReady: false,
         mediaPipeBusy: false,
+        mediaPipeFailed: false,
         stream: null,
+        // Stores exact video-to-canvas cover projection so landmarks match live camera pixels
+        projection: {
+          drawX: 0,
+          drawY: 0,
+          drawW: 0,
+          drawH: 0,
+          mirrorX: false,
+        },
       };
 
       // DOM References
@@ -670,6 +720,12 @@
         engineDot: document.getElementById('engineDot'),
         engineModeText: document.getElementById('engineModeText'),
         cameraSourceTag: document.getElementById('cameraSourceTag'),
+        posePipelineTag: document.getElementById('posePipelineTag'),
+        poseDiagnosticBar: document.getElementById('poseDiagnosticBar'),
+        poseDiagDot: document.getElementById('poseDiagDot'),
+        poseDiagText: document.getElementById('poseDiagText'),
+        btnQuickCriticalTest: document.getElementById('btnQuickCriticalTest'),
+        btnTriggerCriticalPosture: document.getElementById('btnTriggerCriticalPosture'),
         fpsCounter: document.getElementById('fpsCounter'),
         liveStatusPill: document.getElementById('liveStatusPill'),
         liveStatusDot: document.getElementById('liveStatusDot'),
@@ -816,115 +872,32 @@
         dom.evidenceCountBadge.textContent = String(state.evidences.length);
       }
 
-      /**
-       * Threshold controls synchronization.
-       */
-      function syncThresholdUI() {
-        if (state.safeThreshold >= state.riskThreshold - 5) {
-          state.safeThreshold = Math.max(5, state.riskThreshold - 10);
+      function activateCriticalPostureTest() {
+        state.simScenario = 'lifting';
+        state.simulationActive = true;
+        if (state.cameraActive && state.poseEngineMode === 'mediapipe') {
+          state.poseEngineMode = 'simulated';
+          state.poseStatus = 'SIMULATED';
+          state.poseDiagMessage = 'Simulado Sobreposto ativo com postura crítica de flexão lombar (52°).';
         }
-        dom.safeThresholdSlider.value = String(state.safeThreshold);
-        dom.riskThresholdSlider.value = String(state.riskThreshold);
-        dom.safeThresholdValue.textContent = `${state.safeThreshold}°`;
-        dom.riskThresholdValue.textContent = `${state.riskThreshold}°`;
-        dom.limTrunkText.textContent = `Limite: ${state.safeThreshold}° / ${state.riskThreshold}°`;
+        document.querySelectorAll('.sim-scenario-btn').forEach((b) => {
+          const active = b.getAttribute('data-scenario') === 'lifting';
+          b.className = active
+            ? 'sim-scenario-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500/25 text-sky-200 border border-sky-400/60 backdrop-blur-md shrink-0 transition'
+            : 'sim-scenario-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-950/80 text-slate-300 border border-slate-700/80 backdrop-blur-md shrink-0 transition';
+        });
+        updateEngineStatusUI();
+        showToast('Cenário de postura crítica (Flexão de Tronco ~52°) ativado para validação.', 'info');
       }
 
-      dom.safeThresholdSlider.addEventListener('input', (e) => {
-        const val = Number(e.target.value);
-        state.safeThreshold = val;
-        if (state.riskThreshold <= val + 5) {
-          state.riskThreshold = Math.min(75, val + 10);
-        }
-        syncThresholdUI();
-        saveSettings();
-      });
-
-      dom.riskThresholdSlider.addEventListener('input', (e) => {
-        const val = Number(e.target.value);
-        state.riskThreshold = val;
-        if (state.safeThreshold >= val - 5) {
-          state.safeThreshold = Math.max(5, val - 10);
-        }
-        syncThresholdUI();
-        saveSettings();
-      });
-
-      dom.btnResetThresholds.addEventListener('click', () => {
-        state.safeThreshold = 20;
-        state.riskThreshold = 45;
-        syncThresholdUI();
-        saveSettings();
-        showToast('Limiares restaurados para 20° (seguro) e 45° (risco).');
-      });
+      dom.btnQuickCriticalTest.addEventListener('click', activateCriticalPostureTest);
+      dom.btnTriggerCriticalPosture.addEventListener('click', activateCriticalPostureTest);
 
       /**
-       * Renders interactive EPI / PPE checklist buttons.
-       */
-      function renderEpiChecklist() {
-        dom.epiChecklistContainer.innerHTML = '';
-        let okCount = 0;
-
-        state.epiItems.forEach((item) => {
-          if (item.checked) okCount++;
-
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = item.checked
-            ? 'flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/40 text-left transition touch-manipulation'
-            : 'flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-red-500/10 hover:bg-red-500/15 border border-red-500/40 text-left transition touch-manipulation';
-
-          btn.innerHTML = `
-            <span class="text-xs font-semibold ${item.checked ? 'text-emerald-200' : 'text-red-200'} truncate">${escapeHtml(item.label)}</span>
-            <span class="shrink-0 w-5 h-5 rounded-md flex items-center justify-center text-[11px] font-bold ${
-              item.checked
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-red-500 text-white'
-            }">${item.checked ? '✓' : '!'}</span>
-          `;
-
-          btn.addEventListener('click', () => {
-            item.checked = !item.checked;
-            saveSettings();
-            renderEpiChecklist();
-          });
-
-          dom.epiChecklistContainer.appendChild(btn);
-        });
-
-        const total = state.epiItems.length;
-        dom.epiSummaryBadge.textContent = `${okCount}/${total} OK`;
-        if (okCount === total) {
-          dom.epiSummaryBadge.className = 'text-[11px] font-mono-num font-bold px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
-        } else {
-          dom.epiSummaryBadge.className = 'text-[11px] font-mono-num font-bold px-2 py-1 rounded-lg bg-red-500/15 text-red-300 border border-red-500/40';
-        }
-      }
-
-      /**
-       * Scenario buttons for simulated pose testing.
-       */
-      document.querySelectorAll('.sim-scenario-btn').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const scenario = btn.getAttribute('data-scenario');
-          state.simScenario = scenario;
-          if (!state.simulationActive) {
-            state.simulationActive = true;
-            updateEngineStatusUI();
-          }
-          document.querySelectorAll('.sim-scenario-btn').forEach((b) => {
-            const active = b.getAttribute('data-scenario') === scenario;
-            b.className = active
-              ? 'sim-scenario-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500/25 text-sky-200 border border-sky-400/60 backdrop-blur-md shrink-0 transition'
-              : 'sim-scenario-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-950/80 text-slate-300 border border-slate-700/80 backdrop-blur-md shrink-0 transition';
-          });
-        });
-      });
-
-      /**
-       * Initializes MediaPipe Pose if available on the page.
+       * Initializes MediaPipe Pose if available on the page, with safe timeout fallback.
        */
       function initMediaPipePose() {
+        state.mediaPipeLoadStart = performance.now();
         try {
           if (typeof window.Pose === 'function') {
             const pose = new window.Pose({
@@ -945,13 +918,28 @@
                   y: lm.y,
                   visibility: typeof lm.visibility === 'number' ? lm.visibility : 0.9,
                 }));
+                state.lastRealPoseTimestamp = performance.now();
+                if (state.cameraActive && state.poseEngineMode === 'mediapipe') {
+                  state.poseStatus = 'LIVE';
+                  state.poseDiagMessage = 'MediaPipe Pose detectando articulações em tempo real.';
+                  updateEngineStatusUI();
+                }
+              } else if (state.cameraActive && state.poseEngineMode === 'mediapipe') {
+                // Keep live skeleton visible on mobile even if person is temporarily out of frame
+                state.poseStatus = 'LOADING';
+                state.poseDiagMessage = 'Enquadre o corpo/tronco na câmera; sobreposição simulada ativa.';
+                updateEngineStatusUI();
               }
             });
             state.mediaPipePose = pose;
             state.mediaPipeReady = true;
+          } else {
+            state.mediaPipeFailed = true;
+            state.mediaPipeReady = false;
           }
         } catch (err) {
-          console.warn('MediaPipe Pose indisponível; utilizando motor geométrico/simulado:', err);
+          console.warn('MediaPipe Pose indisponível; utilizando sobreposição simulada:', err);
+          state.mediaPipeFailed = true;
           state.mediaPipeReady = false;
         }
       }
@@ -961,11 +949,18 @@
        */
       async function startCamera() {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          showToast('Câmera não suportada neste navegador. Mantendo modo simulado.', 'error');
+          state.poseStatus = 'SIMULATED';
+          state.poseDiagMessage = 'Câmera não suportada neste navegador; esqueleto simulado ativo.';
+          updateEngineStatusUI();
+          showToast('Câmera não suportada neste navegador. Mantendo esqueleto simulado.', 'error');
           return;
         }
 
         stopCameraStreamOnly();
+
+        state.poseStatus = 'LOADING';
+        state.poseDiagMessage = 'Solicitando acesso à câmera e inicializando rastreamento...';
+        updateEngineStatusUI();
 
         const constraints = {
           audio: false,
@@ -980,18 +975,40 @@
           const stream = await navigator.mediaDevices.getUserMedia(constraints);
           state.stream = stream;
           dom.video.srcObject = stream;
+          await new Promise((resolve) => {
+            if (dom.video.readyState >= 1) {
+              resolve();
+            } else {
+              dom.video.onloadedmetadata = () => resolve();
+            }
+          });
           await dom.video.play();
 
           state.cameraActive = true;
-          state.simulationActive = false;
-          dom.video.classList.remove('hidden');
+          state.simulationActive = true;
+          state.mediaPipeLoadStart = performance.now();
+          state.lastRealPoseTimestamp = 0;
+
+          if (state.mediaPipeReady && state.mediaPipePose && !state.mediaPipeFailed) {
+            state.poseEngineMode = 'mediapipe';
+            state.poseStatus = 'LOADING';
+            state.poseDiagMessage = 'Câmera ativa — carregando modelo MediaPipe Pose (fallback automático se demorar).';
+          } else {
+            state.poseEngineMode = 'simulated';
+            state.poseStatus = 'SIMULATED';
+            state.poseDiagMessage = 'Câmera ativa com esqueleto simulado sobreposto em tempo real.';
+          }
+
+          resizeCanvasToContainer();
           updateEngineStatusUI();
           showToast(`Câmera ${state.facingMode === 'environment' ? 'traseira' : 'frontal'} ativada.`);
         } catch (err) {
           console.warn('Erro ao acessar câmera:', err);
           state.cameraActive = false;
-          dom.video.classList.add('hidden');
           state.simulationActive = true;
+          state.poseEngineMode = 'simulated';
+          state.poseStatus = 'SIMULATED';
+          state.poseDiagMessage = 'Câmera indisponível/negada — mantendo esqueleto simulado ativo.';
           updateEngineStatusUI();
           showToast('Permissão de câmera negada ou indisponível. Modo simulado mantido ativo.', 'error');
         }
@@ -1008,9 +1025,12 @@
         stopCameraStreamOnly();
         state.cameraActive = false;
         dom.video.srcObject = null;
-        dom.video.classList.add('hidden');
         if (!state.simulationActive) {
-          state.simulationActive = true;
+          state.poseStatus = 'PAUSED';
+          state.poseDiagMessage = 'Rastreamento pausado.';
+        } else {
+          state.poseStatus = 'SIMULATED';
+          state.poseDiagMessage = 'Câmera desligada — esqueleto simulado ativo.';
         }
         updateEngineStatusUI();
       }
@@ -1018,12 +1038,15 @@
       function updateEngineStatusUI() {
         dom.facingLabel.textContent = state.facingMode === 'environment' ? 'Traseira' : 'Frontal';
         dom.btnToggleCameraLabel.textContent = state.cameraActive ? 'Desligar Câmera' : 'Ativar Câmera';
-        dom.btnToggleSimLabel.textContent = state.simulationActive ? 'Simulação: ON' : 'Simulação: OFF';
+        dom.btnToggleSimLabel.textContent =
+          state.poseEngineMode === 'mediapipe' ? 'Simulado Sobreposto' : 'IA Real (MediaPipe)';
         dom.simScenarioBar.classList.toggle('hidden', !state.simulationActive);
+        dom.poseDiagnosticBar.classList.toggle('hidden', !state.cameraActive && state.poseStatus !== 'LOADING');
 
         if (state.cameraActive) {
           dom.engineDot.className = 'w-2 h-2 rounded-full bg-emerald-400';
-          dom.engineModeText.textContent = state.mediaPipeReady ? 'Câmera + MediaPipe' : 'Câmera Ativa';
+          dom.engineModeText.textContent =
+            state.poseStatus === 'LIVE' ? 'IA Real (MediaPipe)' : 'Câmera + Simulado';
           dom.cameraSourceTag.textContent = state.facingMode === 'environment' ? 'CAM TRASEIRA' : 'CAM FRONTAL';
         } else if (state.simulationActive) {
           dom.engineDot.className = 'w-2 h-2 rounded-full bg-amber-400';
@@ -1034,6 +1057,26 @@
           dom.engineModeText.textContent = 'Pausado';
           dom.cameraSourceTag.textContent = 'PAUSADO';
         }
+
+        if (state.poseStatus === 'LIVE') {
+          dom.posePipelineTag.className = 'px-2.5 py-1 rounded-full text-[11px] font-mono-num bg-emerald-950/85 text-emerald-300 border border-emerald-500/50 backdrop-blur-md';
+          dom.posePipelineTag.textContent = 'POSE: AO VIVO (MP)';
+          dom.poseDiagDot.className = 'w-2 h-2 rounded-full bg-emerald-400 shrink-0';
+        } else if (state.poseStatus === 'LOADING') {
+          dom.posePipelineTag.className = 'px-2.5 py-1 rounded-full text-[11px] font-mono-num bg-sky-950/85 text-sky-300 border border-sky-500/50 backdrop-blur-md';
+          dom.posePipelineTag.textContent = 'POSE: CARREGANDO...';
+          dom.poseDiagDot.className = 'w-2 h-2 rounded-full bg-sky-400 animate-ping shrink-0';
+        } else if (state.poseStatus === 'SIMULATED') {
+          dom.posePipelineTag.className = 'px-2.5 py-1 rounded-full text-[11px] font-mono-num bg-amber-950/85 text-amber-200 border border-amber-500/45 backdrop-blur-md';
+          dom.posePipelineTag.textContent = 'ESQUELETO: SIMULADO';
+          dom.poseDiagDot.className = 'w-2 h-2 rounded-full bg-amber-400 shrink-0';
+        } else {
+          dom.posePipelineTag.className = 'px-2.5 py-1 rounded-full text-[11px] font-mono-num bg-slate-900/85 text-slate-400 border border-slate-700 backdrop-blur-md';
+          dom.posePipelineTag.textContent = 'POSE: PAUSADO';
+          dom.poseDiagDot.className = 'w-2 h-2 rounded-full bg-slate-500 shrink-0';
+        }
+
+        dom.poseDiagText.textContent = state.poseDiagMessage;
       }
 
       dom.btnToggleCamera.addEventListener('click', () => {
@@ -1056,9 +1099,22 @@
       });
 
       dom.btnToggleSim.addEventListener('click', () => {
-        state.simulationActive = !state.simulationActive;
-        if (!state.simulationActive && !state.cameraActive) {
-          state.currentLandmarks = null;
+        if (state.poseEngineMode === 'simulated' && state.mediaPipeReady && !state.mediaPipeFailed) {
+          state.poseEngineMode = 'mediapipe';
+          state.mediaPipeLoadStart = performance.now();
+          state.poseStatus = state.cameraActive ? 'LOADING' : 'SIMULATED';
+          state.poseDiagMessage = state.cameraActive
+            ? 'Alternado para IA Real (MediaPipe) na câmera ao vivo...'
+            : 'IA Real selecionada — ative a câmera para detecção ao vivo (simulado ativo sem câmera).';
+          showToast('Modo IA Real (MediaPipe) selecionado.');
+        } else {
+          state.poseEngineMode = 'simulated';
+          state.simulationActive = true;
+          state.poseStatus = 'SIMULATED';
+          state.poseDiagMessage = state.cameraActive
+            ? 'Esqueleto Simulado Sobreposto ativo sobre a câmera ao vivo.'
+            : 'Esqueleto Simulado ativo.';
+          showToast('Modo Simulado Sobreposto ativado.');
         }
         updateEngineStatusUI();
       });
@@ -1343,32 +1399,35 @@
 
         ctx.clearRect(0, 0, width, height);
 
-        if (state.cameraActive && dom.video.readyState >= 2) {
-          // Draw live video fitting cover nicely
+        const mirrorFrontCamera = state.cameraActive && state.facingMode === 'user';
+        let drawX = 0;
+        let drawY = 0;
+        let drawW = width;
+        let drawH = height;
+
+        if (state.cameraActive && dom.video.readyState >= 2 && dom.video.videoWidth > 0 && dom.video.videoHeight > 0) {
           const vidRatio = dom.video.videoWidth / dom.video.videoHeight;
           const canRatio = width / height;
-          let drawW = width;
-          let drawH = height;
-          let offsetX = 0;
-          let offsetY = 0;
 
           if (vidRatio > canRatio) {
             drawH = height;
             drawW = height * vidRatio;
-            offsetX = (width - drawW) / 2;
+            drawX = (width - drawW) / 2;
+            drawY = 0;
           } else {
             drawW = width;
             drawH = width / vidRatio;
-            offsetY = (height - drawH) / 2;
+            drawX = 0;
+            drawY = (height - drawH) / 2;
           }
 
           ctx.save();
-          if (state.facingMode === 'user') {
+          if (mirrorFrontCamera) {
             ctx.translate(width, 0);
             ctx.scale(-1, 1);
-            ctx.drawImage(dom.video, width - offsetX - drawW, offsetY, drawW, drawH);
+            ctx.drawImage(dom.video, width - drawX - drawW, drawY, drawW, drawH);
           } else {
-            ctx.drawImage(dom.video, offsetX, offsetY, drawW, drawH);
+            ctx.drawImage(dom.video, drawX, drawY, drawW, drawH);
           }
           ctx.restore();
         } else {
@@ -1405,15 +1464,16 @@
           ctx.stroke();
         }
 
+        state.projection = { drawX, drawY, drawW, drawH, mirrorX: mirrorFrontCamera };
+
         if (!landmarks) return;
 
-        // Helper to project normalized coordinates into canvas pixels
+        // Helper to project normalized landmarks (0..1) into exact rendered camera/canvas region
         const project = (pt) => {
-          const mirrorX = state.cameraActive && state.facingMode === 'user';
-          const nx = mirrorX ? 1 - pt.x : pt.x;
+          const nx = mirrorFrontCamera ? 1 - pt.x : pt.x;
           return {
-            x: nx * width,
-            y: pt.y * height,
+            x: drawX + nx * drawW,
+            y: drawY + pt.y * drawH,
           };
         };
 
@@ -1552,20 +1612,55 @@
           state.lastFpsUpdate = now;
         }
 
-        // Send frame to MediaPipe Pose when live camera is active
+        const hasRecentRealPose =
+          state.cameraActive &&
+          state.poseEngineMode === 'mediapipe' &&
+          now - state.lastRealPoseTimestamp < 1200 &&
+          Array.isArray(state.currentLandmarks);
+
+        // Send frame to MediaPipe Pose when live camera is active and MP mode is enabled
         if (
           state.cameraActive &&
+          state.poseEngineMode === 'mediapipe' &&
           state.mediaPipeReady &&
+          !state.mediaPipeFailed &&
           state.mediaPipePose &&
           !state.mediaPipeBusy &&
-          dom.video.readyState >= 2
+          dom.video.readyState >= 2 &&
+          dom.video.videoWidth > 0
         ) {
           state.mediaPipeBusy = true;
           state.mediaPipePose.send({ image: dom.video }).catch(() => {
             state.mediaPipeBusy = false;
+            state.mediaPipeFailed = true;
+            state.poseEngineMode = 'simulated';
+            state.poseStatus = 'SIMULATED';
+            state.poseDiagMessage = 'Falha na inferência MediaPipe; sobreposição simulada ativada.';
+            updateEngineStatusUI();
           });
-        } else if (state.simulationActive) {
+        }
+
+        // If MediaPipe takes > 3.5s on mobile network or fails, automatically keep a visible simulated skeleton
+        if (
+          state.cameraActive &&
+          state.poseEngineMode === 'mediapipe' &&
+          !hasRecentRealPose &&
+          now - state.mediaPipeLoadStart > 3500
+        ) {
+          state.poseStatus = 'SIMULATED';
+          state.poseDiagMessage = 'Tempo limite do modelo MP no dispositivo — esqueleto simulado ativo sobre a câmera.';
+          updateEngineStatusUI();
+        }
+
+        // Always provide landmarks when simulation is active or when real MediaPipe pose hasn't arrived yet
+        if (!hasRecentRealPose && (state.simulationActive || state.cameraActive)) {
           state.currentLandmarks = generateSimulatedLandmarks(now / 1000);
+          if (!state.cameraActive) {
+            state.poseStatus = 'SIMULATED';
+          }
+        } else if (!state.cameraActive && !state.simulationActive) {
+          state.currentLandmarks = null;
+          state.poseStatus = 'PAUSED';
         }
 
         const metrics = evaluateErgonomics(state.currentLandmarks);
